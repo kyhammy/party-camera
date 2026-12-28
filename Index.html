@@ -1,0 +1,128 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Party Camera</title>
+<style>
+body{font-family:sans-serif;background:#111;color:#eee;padding:16px;text-align:center}
+input,button{font-size:18px;padding:12px;margin:6px 0;width:100%;box-sizing:border-box}
+video{width:100%;border-radius:12px}
+</style>
+
+<div id="host" hidden>
+  <h2>New event</h2>
+  <input id="pw" type="password" placeholder="Host password">
+  <input id="ename" placeholder="Event name">
+  <p>Reveal time (leave empty to end by button)</p>
+  <input id="when" type="datetime-local">
+  <button id="create">Create event</button>
+  <p id="link" style="word-break:break-all"></p>
+  <button id="end">End my latest event</button>
+</div>
+
+<div id="guest" hidden>
+  <h2 id="title">Loading…</h2>
+  <input id="gname" placeholder="Your name">
+  <button id="start">Open camera</button>
+  <video id="video" autoplay playsinline muted></video>
+  <button id="snap" hidden>📸 Take photo</button>
+  <button id="flip" hidden>Flip camera</button>
+  <p id="status"></p>
+</div>
+
+<script>
+const API = 'https://script.googleusercontent.com/macros/echo?user_content_key=AYwcFuqvzi9faTn8fMq4NDG0AS_UXVXEDbmvnEysdnzv19SFfb5eBIDjoyDpyrUH1RXqCuuq9e0BJ5QyE0EVS0J01UA7zz0gNajoaIlG3pLJOEQtASpgOET1J7fQX4p0ACCTOLiByI3cDpdC3V6NsHKAaLklV36vfGUSHvFRxVbwIWTHF58ibYLkiFUBYzlf995b3xqijmeK6YsddqezdfIr7ki0PATiXJmC4UhskMWyLHHWC8OguWmYCYCsVtn5stF4WIo2jgy7viWG7cIJu8ciLm8LxUxTvw&lib=M6I4bxozp8MQFKfFgSoCIMyu4Jx7DPIpe';
+const $ = id => document.getElementById(id);
+const code = location.hash.slice(1);
+const call = data => fetch(API, {method: 'POST', body: JSON.stringify(data)})
+  .then(r => r.json());
+
+$(code ? 'guest' : 'host').hidden = false;
+window.onhashchange = () => location.reload();
+
+$('create').onclick = async () => {
+  $('link').textContent = 'Creating…';
+  const r = await call({action: 'create', password: $('pw').value,
+    name: $('ename').value || 'Event',
+    revealAt: $('when').value ? new Date($('when').value).getTime() : null});
+  if (r.error) return $('link').textContent = r.error;
+  localStorage.last = r.code;
+  $('link').textContent = 'Invite link: ' +
+    location.href.split('#')[0] + '#' + r.code;
+};
+
+$('end').onclick = async () => {
+  if (!confirm('End your latest event?')) return;
+  const r = await call({action: 'end', password: $('pw').value,
+    code: localStorage.last});
+  alert(r.error || 'Event ended');
+};
+
+const db = new Promise(done => {
+  const q = indexedDB.open('camera', 1);
+  q.onupgradeneeded = () => q.result.createObjectStore('q', {keyPath: 'id'});
+  q.onsuccess = () => done(q.result);
+});
+async function store(mode, fn) {
+  const t = (await db).transaction('q', mode);
+  const q = fn(t.objectStore('q'));
+  return new Promise(done => t.oncomplete = () => done(q.result));
+}
+
+let busy = false, facing = 'environment';
+async function send() {
+  if (busy) return;
+  busy = true;
+  try {
+    let list = await store('readonly', s => s.getAll());
+    for (const p of list.filter(p => p.code === code)) {
+      $('status').textContent = 'Uploading…';
+      const r = await call(p);
+      if (r.error) throw new Error(r.error);
+      await store('readwrite', s => s.delete(p.id));
+    }
+    $('status').textContent = 'All photos uploaded';
+  } catch (e) {
+    $('status').textContent = 'Photos waiting on this phone: ' + e.message;
+  }
+  busy = false;
+}
+
+async function camera() {
+  if ($('video').srcObject)
+    $('video').srcObject.getTracks().forEach(t => t.stop());
+  $('video').srcObject = await navigator.mediaDevices.getUserMedia(
+    {video: {facingMode: facing, width: {ideal: 1920}}});
+  $('snap').hidden = $('flip').hidden = false;
+}
+
+$('start').onclick = () => {
+  if (!$('gname').value) return alert('Enter your name');
+  localStorage.guest = $('gname').value;
+  camera().catch(e => alert(e.message));
+};
+$('flip').onclick = () => {
+  facing = facing === 'user' ? 'environment' : 'user';
+  camera();
+};
+$('snap').onclick = async () => {
+  const v = $('video'), c = document.createElement('canvas');
+  const k = Math.min(1, 1600 / Math.max(v.videoWidth, v.videoHeight));
+  c.width = v.videoWidth * k;
+  c.height = v.videoHeight * k;
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  await store('readwrite', s => s.put({action: 'upload', code,
+    id: crypto.randomUUID(), guest: localStorage.guest,
+    photo: c.toDataURL('image/jpeg', 0.8).split(',')[1]}));
+  send();
+};
+
+if (code) {
+  $('gname').value = localStorage.guest || '';
+  call({action: 'join', code}).then(r => {
+    $('title').textContent = r.error || r.name + (r.open ? '' : ' (ended)');
+    $('start').hidden = !!r.error || !r.open;
+  });
+  send();
+  setInterval(send, 15000);
+}
+</script>
